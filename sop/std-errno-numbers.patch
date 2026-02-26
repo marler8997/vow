@@ -1,0 +1,35 @@
+diff --git a/posix.zig b/posix.zig
+index 2deeb0f..f4f57b5 100644
+--- a/posix.zig
++++ b/posix.zig
+@@ -693,7 +693,7 @@ pub fn munmap(memory: []align(page_size_min) const u8) void {
+         .INVAL => unreachable, // Invalid parameters.
+         .NOMEM => unreachable, // Attempted to unmap a region in the middle of an existing mapping.
+         else => |e| if (std.options.unexpected_error_tracing) {
+-            std.debug.panic("unexpected errno: {d} ({t})", .{ @backingInt(e), e });
++            std.debug.panic("unexpected errno: {d}", .{@backingInt(e)});
+         } else unreachable,
+     }
+ }
+diff --git a/Io/Threaded.zig b/Io/Threaded.zig
+index 5df6c2f..bb2a6e5 100644
+--- a/Io/Threaded.zig
++++ b/Io/Threaded.zig
+@@ -14545,7 +14545,7 @@ fn address6ToPosix(a: *const net.Ip6Address) posix.sockaddr.in6 {
+ }
+ 
+ pub fn errnoBug(err: posix.E) Io.UnexpectedError {
+-    if (is_debug) std.debug.panic("programmer bug caused syscall error: {t}", .{err});
++    if (is_debug) std.debug.panic("programmer bug caused syscall error: errno {d}", .{@backingInt(err)});
+     return error.Unexpected;
+ }
+ 
+@@ -19371,7 +19371,7 @@ fn fileMemoryMapDestroy(userdata: ?*anyopaque, mm: *File.MemoryMap) void {
+                 .SUCCESS => {},
+                 else => |e| {
+                     if (builtin.mode == .debug)
+-                        std.log.err("failed to unmap {d} bytes at {*}: {t}", .{ memory.len, memory.ptr, e });
++                        std.log.err("failed to unmap {d} bytes at {*}: errno {d}", .{ memory.len, memory.ptr, @backingInt(e) });
+                 },
+             }
+         },
