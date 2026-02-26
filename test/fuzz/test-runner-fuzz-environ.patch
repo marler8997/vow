@@ -1,0 +1,12 @@
+diff --git a/test_runner.zig b/test_runner.zig
+index 0438a8d..04dc484 100644
+--- a/test_runner.zig
++++ b/test_runner.zig
+@@ -442,6 +442,7 @@ var fuzz_runner: if (builtin.fuzz) struct {
+         defer if (testing.allocator_instance.deinit() != 0) std.process.exit(1);
+         is_fuzz_test = false;
+ 
++        testing.environ = fuzz_runner.threaded_io.environ.process_environ;
+         testing.io_instance = .init(testing.allocator, .{
+             .argv0 = fuzz_runner.threaded_io.argv0,
+             .environ = fuzz_runner.threaded_io.environ.process_environ,

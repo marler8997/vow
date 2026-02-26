@@ -1,0 +1,67 @@
+name: Test
+on: [pull_request, workflow_dispatch]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    # a run takes about 20 minutes; GitHub's default is 6 hours
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: marler8997/setup-anyzig@master
+      # the runners have no GPU, so the tests run on Mesa's CPU driver,
+      # lavapipe; test/unkillable mounts through fusermount3; test/cycle,
+      # test/fuzz and test/run_examples start Xvfb, weston, Xwayland and sway
+      # themselves, test/cycle and test/fuzz run sop under the validation
+      # layer, and test/run_examples reads sway's pixels with grim
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libvulkan1 mesa-vulkan-drivers fuse3 \
+            xvfb weston xwayland vulkan-validationlayers sway grim
+      # Some tests stall GPU work: the test layer makes a submit wait on a
+      # semaphore that it signals only when the test says so, and sop goes on
+      # while the work waits. sop exports a sync file for each submit, to learn
+      # when its work is done. Mesa's drivers, lavapipe included, keep a submit
+      # that waits on an unsignaled semaphore in their own queue instead of
+      # sending it to the GPU, and their export of its sync file waits until
+      # it's sent. So with a stall, sop is stuck in the export until the test
+      # ends the stall, and the test layer fails the test.
+      - run: zig build -Dskip-gpu-stalls -Dskip-render-node -Dskip-desktops test --summary all
+        working-directory: test
+      - run: zig build --summary all
+        working-directory: examples
+  # sop takes its dynamic linker and libc from /usr/bin/env, so each libc
+  # needs a run: glibc before 2.34 keeps dlopen in libdl.so.2 and
+  # pthread_key_create in libpthread.so.0, and Alpine's is musl. The test is
+  # a static executable, built here and run in each distribution's container.
+  # The containers keep Docker's default seccomp profile, which fails clone3,
+  # so they also check that vow starts sop without it.
+  libc:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: marler8997/setup-anyzig@master
+      - run: zig build install-libc --summary all
+        working-directory: test
+      # Ubuntu 20.04's lavapipe has only Vulkan 1.1, so there the test stops
+      # after the device list
+      - name: ubuntu 20.04, glibc 2.31
+        run: |
+          docker run --rm -v "$PWD/test/zig-out/bin:/test:ro" \
+            ubuntu:20.04 sh -ec 'apt-get update -q
+            DEBIAN_FRONTEND=noninteractive apt-get install -yq libvulkan1 mesa-vulkan-drivers >/dev/null
+            /test/libc list'
+      - name: alpine, musl
+        run: |
+          docker run --rm -v "$PWD/test/zig-out/bin:/test:ro" \
+            alpine:latest sh -ec 'apk add -q vulkan-loader mesa-vulkan-swrast
+            /test/libc'
+      - name: fedora
+        run: |
+          docker run --rm -v "$PWD/test/zig-out/bin:/test:ro" \
+            fedora:latest sh -ec 'dnf install -yq vulkan-loader mesa-vulkan-drivers
+            /test/libc'
+      - name: arch
+        run: |
+          docker run --rm -v "$PWD/test/zig-out/bin:/test:ro" \
+            archlinux:latest sh -ec 'pacman -Syq --noconfirm vulkan-icd-loader vulkan-swrast >/dev/null
+            /test/libc'

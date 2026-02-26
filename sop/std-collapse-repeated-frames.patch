@@ -1,0 +1,64 @@
+diff --git a/debug.zig b/debug.zig
+--- a/debug.zig
++++ b/debug.zig
+@@ -756,6 +756,12 @@
+     var total_frames: usize = 0;
+     var wait_for = options.first_address;
+     var printed_any_frame = false;
++    // A stack overflow's recursion is thousands of the same frame, which print
++    // as one, and count only toward a larger limit, for a cycle in broken
++    // unwind information.
++    var last_ret_addr: ?usize = null;
++    var repeats: usize = 0;
++    var collapsed: usize = 0;
+     const io = std.Options.debug_io;
+     while (true) switch (it.next(io)) {
+         .switch_to_fp => |unwind_error| {
+@@ -763,6 +769,7 @@
+                 .useless, .unsafe => {},
+                 .safe, .ideal => continue, // no need to even warn
+             }
++            try writeRepeats(writer, &repeats);
+             const module_name = di.getModuleName(io, unwind_error.address) catch "???";
+             const caption: []const u8 = switch (unwind_error.err) {
+                 error.MissingDebugInfo => "unwind info unavailable",
+@@ -792,7 +799,8 @@
+         },
+         .end => break,
+         .frame => |ret_addr| {
+-            if (total_frames > 10_000) {
++            if (total_frames - collapsed > 10_000 or total_frames > 1 << 20) {
++                try writeRepeats(writer, &repeats);
+                 t.setColor(.dim) catch {};
+                 try writer.print(
+                     "Stopping trace after {d} frames (large frame count may indicate broken debug info)\n",
+@@ -806,6 +814,13 @@
+                 if (ret_addr != target) continue;
+                 wait_for = null;
+             }
++            if (last_ret_addr == ret_addr) {
++                repeats += 1;
++                collapsed += 1;
++                continue;
++            }
++            try writeRepeats(writer, &repeats);
++            last_ret_addr = ret_addr;
+             // `ret_addr` is the return address, which is *after* the function call.
+             // Subtract 1 to get an address *in* the function call for a better source location.
+             try printSourceAtAddress(io, &text_arena, di, t, .{
+@@ -815,8 +830,15 @@
+             printed_any_frame = true;
+         },
+     };
++    try writeRepeats(writer, &repeats);
+     if (!printed_any_frame) return writer.writeAll("(empty stack trace)\n");
+ }
++
++fn writeRepeats(writer: *Writer, repeats: *usize) Writer.Error!void {
++    if (repeats.* == 0) return;
++    try writer.print("(the frame above repeats {d} more times)\n", .{repeats.*});
++    repeats.* = 0;
++}
+ /// A thin wrapper around `writeCurrentStackTrace` which writes to stderr and ignores write errors.
+ pub fn dumpCurrentStackTrace(options: StackUnwindOptions) void {
+     const io = std.Options.debug_io;
