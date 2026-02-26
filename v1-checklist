@@ -1,0 +1,69 @@
+What has to be done before the first release of vow.  Until then, every change
+is amended into the initial commit.
+
+Testing:
+- the linear dma-buf path on an X server without DRI3 1.2 other than Xorg
+  with NVIDIA's driver, such as Xorg with xf86-video-intel.
+- a hybrid-GPU laptop, for sop handing the display server dma-bufs only from
+  the GPU it renders with (Device.Flags.display).  The linear copy for an
+  app that wants the other GPU (TODO in sop) can come after.
+- AMD hardware, for RADV's export path, which NVIDIA behind a layer that
+  refuses imports of memory backed by a file stands in for.
+- KDE Plasma 6, whose KWin has wp_presentation.
+- NixOS, where /usr/bin/env's dynamic linker is a /nix/store path.  No
+  run covers it.
+- aarch64 with pointer authentication, whose signed return addresses the
+  stack scan may match to no mapping.
+
+Features:
+- explicit sync on X11: PresentPixmapSynced, of Present 1.4, needs the
+  request in zigx, and Xwayland 24.1 or newer to test on.
+- explicit sync, presenting right away: sop signals a frame's acquire point
+  itself, once the frame's sync file fires.  Importing the sync file into
+  the acquire point instead would present at once and save that wait.  A
+  frame could then be shown before sop sees its sync file fire, so
+  frameShown sets the rendered flag too.
+
+Resumable timeouts:
+- tests: newWindowImagesResume runs on no device here, on either path:
+  NVIDIA uses memfd frames, which need no request, and lavapipe skips
+  test/stall.  Held-draw resumes don't run on lavapipe.  Untested: the
+  destroys of an image or device vow can't map.
+
+Tests:
+- on the NVIDIA GTX 1650 with driver 580.196.07, one or two tests fail in
+  most ./runtests runs, and none of them alone.  A sop crashes, reading
+  through a null pointer on a thread of NVIDIA's driver
+  (libnvidia-eglcore+0xc18f36), or gets VK_ERROR_DEVICE_LOST from
+  vkCreateDevice.  It happened in create, race and cycle.  The kernel logs
+  about 30 NVIDIA Xid errors (13, 31, 32 and 69) from sops in each run.  The
+  cause isn't found.  Turning off NVIDIA's shader disk cache didn't stop it.
+- fuzz failed once on CI (run 49056065064), on weston_pixman presenting
+  through wl_shm.  In the corpus input that kills sop, the recovery's attach
+  at 320x240 had Weston reject a buffer with stride 1280 as running past
+  the end of its pool.  It doesn't happen here, on lavapipe, even with the
+  CPUs contended.  The cause isn't found; fuzz now logs the images it gave
+  display on a protocol error.
+- stall's Gpu.deinit with a stalled frame fails, rather than retrying, if
+  sop isn't in await_gpu within 1000 ms.
+- init's error for vm.memfd_noexec at 2 is untested; setting it needs root.
+- CI skips three of the hang test's cases.  readDevice's needs two devices,
+  and lavapipe is one.  The retired renderers' need a GPU that stalls.  X11
+  attach's needs a render node.
+- pixels aren't checked on weston, KWin or GNOME.  X11 modes read them with
+  GetImage, sway with grim, and wayland_fake from the wl_shm pools, which
+  c_triangle doesn't run.
+- explicit sync runs only on a compositor with linux-drm-syncobj-v1, which
+  this machine's sway 1.9, KWin 5.27 and GNOME 46 lack, and Weston up to 16
+  too.  The run-examples Wayland modes expect it wherever the compositor
+  advertises it and the render node has syncobj timelines.  CI's runners
+  have no render node.
+- no test leaves an explicit-sync frame pending on a release point, so
+  nothing checks sop registers the syncobj eventfd that draws it.
+
+Cleanup:
+- redundant state: display's Display.ready.
+- display scans every race on each X11 message and every window on each
+  Wayland event, now linear in the app's window count.
+- c_triangle copies vow's window images into display's by hand; matching the
+  layouts would save every C app that.
