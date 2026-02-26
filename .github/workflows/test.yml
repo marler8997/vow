@@ -1,0 +1,29 @@
+name: Test
+on: [pull_request, workflow_dispatch]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: marler8997/setup-anyzig@master
+      # the runners have no GPU, so the tests run on Mesa's CPU driver,
+      # lavapipe; test/unkillable mounts through fusermount3; test/cycle,
+      # test/fuzz and test/run_examples start Xvfb, weston, Xwayland and sway
+      # themselves, test/cycle and test/fuzz run sop under the validation
+      # layer, and test/run_examples reads sway's pixels with grim
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libvulkan1 mesa-vulkan-drivers fuse3 \
+            xvfb weston xwayland vulkan-validationlayers sway grim
+      # Some tests stall GPU work: the test layer makes a submit wait on a
+      # semaphore that it signals only when the test says so, and sop goes on
+      # while the work waits. sop exports a sync file for each submit, to learn
+      # when its work is done. Mesa's drivers, lavapipe included, keep a submit
+      # that waits on an unsignaled semaphore in their own queue instead of
+      # sending it to the GPU, and their export of its sync file waits until
+      # it's sent. So with a stall, sop is stuck in the export until the test
+      # ends the stall, and the test layer fails the test.
+      - run: zig build -Dskip-gpu-stalls -Dskip-render-node -Dskip-desktops test --summary all
+        working-directory: test
+      - run: zig build --summary all
+        working-directory: examples

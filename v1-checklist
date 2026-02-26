@@ -1,0 +1,138 @@
+What has to be done before the first release of vow.  Until then, every change
+is amended into the initial commit.
+
+Testing:
+- the linear dma-buf path on an X server without DRI3 1.2 other than Xorg
+  with NVIDIA's driver, such as Xorg with xf86-video-intel.
+- a hybrid-GPU laptop, for sop handing the display server dma-bufs only from
+  the GPU it renders with (Device.Flags.display).  The linear copy for an
+  app that wants the other GPU (TODO in sop) can come after.
+- AMD hardware, for RADV's export path, which NVIDIA behind a layer that
+  refuses imports of memory backed by a file stands in for.
+- KDE Plasma 6, whose KWin has wp_presentation.
+
+Features:
+- explicit sync on X11: PresentPixmapSynced, of Present 1.4, needs the
+  request in zigx, and Xwayland 24.1 or newer to test on.
+- explicit sync, presenting right away: sop signals a frame's acquire point
+  itself, once the frame's sync file fires.  Importing the sync file into
+  the acquire point instead would present at once and save that wait.  A
+  frame could then be shown before sop sees its sync file fire, so
+  frameShown sets the rendered flag too.
+- Only sway 1.11 and newer have linux-drm-syncobj-v1, so ./runtests covers
+  explicit sync only with one first on PATH: sway_dmabuf expects it when
+  sway offers it.  Weston has none, up to 16.  CI can't run sway_dmabuf,
+  since its runners have no render node.
+
+From the review of the initial commit (12-11).
+
+Bugs:
+- waits for sop's start, display messages, eventfd reads and an untaken
+  request use a hardcoded 5 s, not the call's timeout.
+- after deinit's timeout, vow logs "driver step none": log the operation too.
+- WindowId and ImageId values that aren't 0..n-1 index out of bounds; check
+  them in configure.
+- stuck_sop panics the app on an unexpected /proc line or a scan child that
+  dies; log and stop instead.  ENOENT from an unmounted /proc logs "sop
+  exited".
+- sop: wl_surface.damage gets buffer pixels, not surface coordinates; use
+  damage_buffer.
+- sop: storeOperation relabels .start as display_messages when an X message
+  comes during the DRI3 Open wait, so its timeout names the wrong step.
+
+Decisions:
+- glibc before 2.34 keeps dlopen and pthread in libdl and libpthread, which
+  sop doesn't name, so sop likely fails to load on RHEL 8, Ubuntu 20.04 and
+  Debian 11.  Support them with more DT_NEEDED slots, or state the floor and
+  have init report it.
+- sop's executable memfd has no MFD_EXEC, so init likely fails with
+  vm.memfd_noexec set.  Kernels before 6.3 reject MFD_EXEC.
+- a window's first pass with keep loads a buffer from two presents ago on
+  dma-buf windows, or undefined contents.  Require a clear, or have sop copy
+  the last frame.
+- sop's exit signal is SIGCHLD, which is why apps mustn't waitpid(-1) or
+  ignore SIGCHLD.  An exit signal of 0 may remove that rule.
+- C ABI: no version or struct size reaches vow_init or display_connect, no
+  extern "C" guards, and zeroed structs aren't safe defaults (sop_stderr 0
+  is stdin; display checks only timelines[0] for -1).
+- every sop fatal error exits 1, so the app can't tell misuse from a driver
+  fault.  The reference design sent the error on the socket.
+- display: Wayland with pointer = true delivers nothing silently.
+
+Docs:
+- DESIGN says the triangle example closes on Ctrl-C; nothing handles SIGINT.
+- README's per-frame steps leave out frameShown, frameFailure, and Wayland's
+  newWindowImages and setWindowBuffers.
+- README gives no recovery for a frame that fails device_lost.
+- README needs a requirements section: Linux on x86_64 or aarch64, Zig 0.17,
+  libvulkan.so.1, Vulkan 1.3, MIT-SHM and Present on X11, and nothing else
+  may reap sop until deinit.
+- README: nextTimeoutMs is never mentioned; .headless isn't either; the
+  library names don't list the modes; README.md:66 is ungrammatical and
+  doesn't say how to run an example; sop dlopens libvulkan.so.1.
+- DESIGN's two-replies passage is stale: sop acks every request with a reply.
+- DESIGN's "Not done yet" list, "TODO's first entry" and "Today it requires
+  Vulkan 1.3" are status, not design.  DESIGN never mentions test/orphan.
+- vow_template's destroyDevice doc says deinit kills sop and the device.
+- readDevice, deallocDeviceList and destroyImage have no doc comment;
+  README says every function has one.
+- vow.h: vow_image_pixels is also invalid after vow_destroy_image; say vow
+  owns shm.memfd; vow_init closes the X11 socket only once Gpu.init runs.
+- departures from reference/design.md not in DESIGN: samplers always clamp,
+  pipelines compile in createDevice, one eventfd write per window.
+- no LICENSE.
+
+Examples:
+- timed_out is fatal everywhere but createDevice; restart on it, as on
+  sop_exited.
+- errExitDialog exits with a live Gpu, skipping deinit.
+- fail(app, recoverable: bool, ...) takes a bare bool; drawIfStopped's doc
+  comment describes giveWindowImages; examples/build.zig uses .ReleaseFast.
+- video's first pass keeps whatever the target held (see Decisions).
+
+Tests:
+- the dma-buf modes expect the path sop's own log names, so a regression to
+  shm passes them all.  Make the expectation an input.
+- cleanup on expiry or error (server.stop, fusermount3, thread joins) can
+  block, and runs before the error is printed.
+- fuzz has no deadline, and the CI job has no timeout-minutes.
+- 10 s deadlines wrap 60 s timeouts (stall, race, image, orphan); image and
+  cycle never label their waits.
+- stall returns before validation.check under -Dskip-gpu-stalls.
+- an injected layer failure has no acknowledgement, so "no sync files" is
+  inferred and checkLostMarkers can pass vacuously; create ignores
+  createdDevice errors other than device_lost.
+- run_examples asserts 10 frames in fixed one-second windows.
+- short deinit timeouts (create 1000 ms, stall 200 ms) race sop reaching the
+  hung call.
+- most misuse checks are untested: 2 of sop's 57, about 15 of vow's 80.
+- presenting is tested only in Debug.
+- no pixel check for texture uploads, formats or samplers.
+- desktop sessions leak when a test fails.
+- cycle compares SYS.poll, which aarch64 doesn't have.
+- server.zig runs apt-get download inside a test.
+- duplicated helpers (createDevice in 7 files, logFn in 5) have diverged.
+- the cached GPU test runs are never rerun by a second ./runtests.
+
+Cleanup:
+- redundant state: Device.Flags dmabuf + explicit_sync (three states),
+  FrameCounts.push_size (sop never reads it), no_device's kind,
+  WaylandWindow.offsets, vow_window_buffers.explicit_sync, Vow.frames
+  rewritten per frame, display's Display.ready, sop's submitted + submit.at,
+  State.Window width and height.
+- bare bools: sop's Renderer.init and importProbe.
+- Marker.sync_file uses -1 where everything else uses ?fd_t.
+- Dlerror.len holds bytes (size).
+- an AttachFd failure logs no errno.
+- sop requeries getPhysicalDeviceMemoryProperties per renderer.
+- sop's exit() TODO about vkDestroyInstance; the fds.exe comment is stale.
+- with explicit sync, every present registers a syncobj eventfd, waking sop
+  per frame with nothing to draw.
+- a frame left pending leaves no trace of why; log it at hang-up.
+- doc comments on the wrong declaration (impl 677, 849, 2105, 3777, proto
+  2001, vow_template 658); unused monotonicMs and sopExited.
+- display scans every race on each X11 message and every window on each
+  Wayland event, now linear in the app's window count.
+- vow_buffer_config.name is unchecked and used only in one error.
+- c_triangle copies vow's window images into display's by hand; matching the
+  layouts would save every C app that.
