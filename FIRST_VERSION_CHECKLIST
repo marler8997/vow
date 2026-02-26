@@ -1,0 +1,59 @@
+What has to be done before the first release of vow.  Until then, every change
+is amended into the initial commit.
+
+- populate README.md
+
+API and protocol, which apps would break on if they changed after the release:
+- the display module is its own public module: implement its Wayland error
+  dialog (wayland.zig) and settle "not sure about this function"
+  (display.zig).
+
+Correctness:
+- hybrid GPUs: sop hands the display server dma-bufs whenever a modifier is
+  shared, never checking that the server's GPU is the one rendering.  A
+  discrete GPU on a hybrid laptop can then give the integrated one a linear
+  dma-buf in VRAM it can't read.  Find the server's device (DRI3 Open's fd on
+  X11, linux-dmabuf v4 feedback's main_device on Wayland) and match it to
+  each Vulkan device's nodes (VK_EXT_physical_device_drm).  Use readback on
+  any other device, or when it can't tell, and say which drives the display
+  in Device.Flags so apps can prefer it.  The linear copy for an app that
+  wants the other GPU (TODO in sop) can come after.
+- sop's and the app's stderr writes can interleave (the stderr lock TODOs
+  in vow and sop).
+- a hang: cycle-x11-dmabuf hung once (12-03) after creating its device
+  again, with the window's first frame never shown and no Xid.  223 runs
+  since, with and without vkloop loading the GPU, haven't reproduced it.
+  Likely the NVIDIA fault's hang (TODO's first entry), unconfirmed; either
+  way, an app waits forever on a GPU that never finishes.  On a hang,
+  runtests prints each thread's wchan, sop's anonymous-inode fds (an
+  open sync_file is a frame still on the GPU) and the servers' logs.
+  The app now sets the time limit: createDevice doesn't wait for the GPU,
+  frameRendered says whether a window's frame finished, and Gpu.deinit
+  kills sop, which test/stall checks.
+- GPU waits an app can't time, each of which hangs it on a GPU that never
+  finishes: drawImage; resizeWindow with a frame in flight, which sop
+  finishes first (finishGpuFrame); a device without sync files, where sop
+  waits on each frame; and destroyDevice with no frame finished since
+  createDevice, which waits for the textures' layout change.  test/stall
+  can cover each, once sop answers requests while a frame is stalled.
+- explicit sync, which NVIDIA needs: sop presents each frame only once the
+  GPU is done with it (its semaphore's sync file, then its fence).  With
+  linux-drm-syncobj-v1 on Wayland and PresentPixmapSynced on X11 it hands
+  the display server a sync point and presents right away.  Needs DRM
+  syncobjs (the render node), the Wayland protocol in wayland-zig and
+  Present 1.4's request in zigx.  A frame can then be shown before sop sees
+  its sync file fire, so frameShown sets the rendered flag too.
+
+Testing:
+- runtests won't be merged as it is: move what it checks into zig build
+  steps that fetch their own dependencies (display servers, Python), as
+  test/stall did for a stalled frame, or leave it out.
+- real desktops runtests can't run headless: native Xorg on NVIDIA (DRI3
+  there is untested); a hybrid-GPU laptop; KDE Plasma 6, whose KWin has
+  wp_presentation.
+- the NVIDIA fault (TODO's first entry) is below vow, but decide what the
+  release says about it.
+
+Docs:
+- a README for apps: the configuration, frames, each error kind and what to
+  do about it, and recovering from a lost device or a sop that exited.

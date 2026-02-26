@@ -1,0 +1,50 @@
+.{
+    .name = .vow,
+    .fingerprint = 0x83395e076bf7d903,
+    .version = "0.0.1",
+    .minimum_zig_version = "0.17.0",
+    .zig_version = "0.17.1",
+    .dependencies = .{
+        .linux = .{
+            .url = "git+https://github.com/marler8997/linux-zig#e83f67285288d4f9f00bc37d94c0359579e3eac8",
+            .hash = "linux-0.0.0-S12AGdLSAgAF2DZDA8J147tqnUy1hQdSv_9EHMy4Y53-",
+        },
+        .vulkan = .{
+            .url = "git+https://github.com/Snektron/vulkan-zig#6727ebe2c764eb621a2b56c460b4acded72e76fd",
+            .hash = "vulkan-0.0.0-r7Ytx_KJAwA4dG8cx7pUBhfdqz80XWCV7xsCFHCA1upR",
+        },
+        .vulkan_headers = .{
+            .url = "https://github.com/KhronosGroup/Vulkan-Headers/archive/v1.4.369.tar.gz",
+            .hash = "N-V-__8AAB5MiwIHZ-xzOzH98dswZMouQWfEZ1cimKD-hmEt",
+        },
+        .x11 = .{
+            .url = "git+https://github.com/marler8997/zigx#424abe6f197a911a32e35534868cd021b0913cab",
+            .hash = "x11-0.0.0-yWuw5hZ1DgALjRFMcXEQZ8J2enJuvjzatSCTS09j7KFA",
+        },
+        .wayland = .{
+            .url = "git+https://github.com/marler8997/wayland-zig#0a51ea236dea44f2bdfd333e94b9b2ccf01dd7c2",
+            .hash = "wayland-0.0.0-nl2ruaCVAQDM1oqeY4Ez4C30myyx6N0TFINhXBsdmZYv",
+        },
+        .patch = .{
+            .url = "git+https://github.com/marler8997/zig-patch#c3ad78b305ba03bcd645c0bac004d1719407c6b8",
+            .hash = "patch-0.0.0-WCKjsxixAADfwXQv4Vugyxo6PFbDFuuyM7ly3OiqZRYR",
+        },
+        .shader_compiler = .{
+            .url = "git+https://codeberg.org/Games-by-Mason/mr_glsl#08affb9bcf26667ff5e88963d8e6d69fe90326a7",
+            .hash = "mr_glsl-1.2.0-TvZVkF3AAADuQ3vlTxLBJIeW183PC7qOQLN00VUdG1yP",
+            .lazy = true,
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "display",
+        "examples",
+        "placeholders",
+        "types",
+        "sop",
+        "sop_layout",
+        "vow",
+        "vowproto",
+    },
+}
