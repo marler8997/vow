@@ -1,0 +1,370 @@
+//! Draws into an image with no display server and checks its pixels: a
+//! clear, an opaque triangle, a blended one over both, a frame that keeps
+//! what's there, a clear to transparent, and rects drawn as instances from a
+//! buffer the shader reads by its address, then again after the buffer
+//! changes, and a clipped draw then one that isn't. Then dispatch after
+//! another call took the drawn event the app's poll saw, which has to return
+//! at once. An image whose pixels are over the shared memory vow allows
+//! fails with too_large. sop runs under the validation layer, which has to report no
+//! error.
+
+const vow = @import("vow_template").configure(.{
+    .ImageId = enum { main, other },
+    .ModuleId = enum { app },
+}, .{
+    .application_name = "image",
+    .application_version = 0,
+    .images = .{
+        .main = .{ .max_passes = 2, .max_draws = 2, .max_clips = 1 },
+        .other = .{ .max_passes = 1, .max_draws = 0 },
+    },
+    .modules = .{ .app = .{
+        .buffers = &.{.{ .name = "rects", .size = max_rects * @sizeOf(Rect) }},
+        .pipelines = &.{ .{
+            .name = "solid",
+            .Push = SolidPush,
+            .vertex_spirv = @embedFile("solid.vert.spv"),
+            .fragment_spirv = @embedFile("solid.frag.spv"),
+        }, .{
+            .name = "blended",
+            .Push = SolidPush,
+            .vertex_spirv = @embedFile("solid.vert.spv"),
+            .fragment_spirv = @embedFile("solid.frag.spv"),
+            .blend = .{
+                .color = .{ .src = .src_alpha, .dst = .one_minus_src_alpha },
+                .alpha = .{ .src = .one, .dst = .one_minus_src_alpha },
+            },
+        }, .{
+            .name = "rects",
+            .Push = RectsPush,
+            .vertex_spirv = @embedFile("rects.vert.spv"),
+            .fragment_spirv = @embedFile("solid.frag.spv"),
+        } },
+    } },
+});
+
+const SolidPush = extern struct {
+    colors: [3][4]f32,
+    positions: [3][2]f32,
+};
+
+/// rects.vert's, which draws an instance per rect.
+const RectsPush = extern struct {
+    /// The device address of the rects buffer.
+    rects: u64,
+};
+
+/// In normalized device coordinates.
+const Rect = extern struct {
+    min: [2]f32,
+    max: [2]f32,
+    color: [4]f32,
+};
+
+const max_rects = 3;
+
+const width = 64;
+const height = 48;
+
+/// Normalized device coordinates, -1 to 1 from the top left.
+const top_left_half = [3][2]f32{ .{ -1, -1 }, .{ 1, -1 }, .{ -1, 1 } };
+const whole = [3][2]f32{ .{ -1, -1 }, .{ 3, -1 }, .{ -1, 3 } };
+const in_top_left = Point{ .x = 2, .y = 2 };
+const in_bottom_right = Point{ .x = width - 3, .y = height - 3 };
+const in_top_right = Point{ .x = width - 3, .y = 2 };
+const in_bottom_left = Point{ .x = 2, .y = height - 3 };
+
+const red = [4]f32{ 1, 0, 0, 1 };
+const green = [4]f32{ 0, 1, 0, 1 };
+const blue = [4]f32{ 0, 0, 1, 1 };
+const white = [4]f32{ 1, 1, 1, 1 };
+
+const Point = struct { x: u32, y: u32 };
+
+/// Beside the other tests, which create devices too, NVIDIA's vkCreateDevice
+/// can take longer than vow's default. So can vkCreateInstance, in
+/// loadVulkan, while NVIDIA's kernel driver tears down a sop another test
+/// killed: a sop held there waited in os_acquire_rwlock_write (12-09).
+const device_timeout_ms = 60_000;
+
+pub fn main(init: std.process.Init.Minimal) void {
+    deadline.start(.{ .on_expire = printSopLog });
+    createSopLog();
+    var validation: test_validation.Validation = undefined;
+    validation.start(init.environ);
+    var sop_read_buffer: [vow.Gpu.sop_read_buffer_size]u8 = undefined;
+    var sop_write_buffer: [vow.Gpu.sop_write_buffer_size]u8 = undefined;
+    var gpu = blk: {
+        var err: vow.InitError = undefined;
+        break :blk vow.Gpu.init(&err, .{
+            .environ = validation.environ(init.environ),
+            .display = .headless,
+            .sop_stderr = .{ .fd = sop_log },
+            .sop_log_level = .info,
+            .sop_read_buffer = &sop_read_buffer,
+            .sop_write_buffer = &sop_write_buffer,
+        }) catch errExit("vow error: {f}", .{err});
+    };
+    {
+        var err: vow.LoadVulkanError = undefined;
+        gpu.loadVulkan(&err, .{ .timeout = .{ .millis = device_timeout_ms } }) catch
+            errExit("vow error: {f}", .{err});
+    }
+    createDevice(&gpu);
+    {
+        var err: vow.CreateImageError = undefined;
+        gpu.createImage(&err, .main, width, height, .{}) catch errExit("vow error: {f}", .{err});
+    }
+
+    var pixels: []const u8 = undefined;
+    var frame = gpu.beginImageFrame(.main);
+    frame.pass(.{ 0, 0, 1, 1 });
+    frame.draw(.{ .app = .solid }, .{
+        .push = solidPush(.{ 1, 0, 0, 1 }, top_left_half),
+        .vertex_count = 3,
+    });
+    frame.pass(null);
+    frame.draw(.{ .app = .blended }, .{
+        .push = solidPush(.{ 0, 1, 0, 0.5 }, whole),
+        .vertex_count = 3,
+    });
+    pixels = draw(&gpu);
+    // half green over red, and over blue
+    check(pixels, "blended", in_top_left, .{ 0, 128, 128, 255 });
+    check(pixels, "blended", in_bottom_right, .{ 128, 128, 0, 255 });
+
+    frame = gpu.beginImageFrame(.main);
+    frame.pass(null);
+    pixels = draw(&gpu);
+    check(pixels, "kept", in_top_left, .{ 0, 128, 128, 255 });
+    check(pixels, "kept", in_bottom_right, .{ 128, 128, 0, 255 });
+
+    frame = gpu.beginImageFrame(.main);
+    frame.pass(.{ 1, 1, 1, 0 });
+    pixels = draw(&gpu);
+    check(pixels, "transparent", in_top_left, .{ 255, 255, 255, 0 });
+
+    // a rect in each quadrant but the bottom right
+    const rects = std.mem.bytesAsValue(
+        [max_rects]Rect,
+        gpu.buffer(.{ .app = .rects }),
+    );
+    rects.* = .{
+        .{ .min = .{ -1, -1 }, .max = .{ 0, 0 }, .color = red },
+        .{ .min = .{ 0, -1 }, .max = .{ 1, 0 }, .color = green },
+        .{ .min = .{ -1, 0 }, .max = .{ 0, 1 }, .color = blue },
+    };
+    frame = gpu.beginImageFrame(.main);
+    frame.pass(.{ 0, 0, 0, 1 });
+    frame.draw(.{ .app = .rects }, .{
+        .push = .{ .rects = gpu.bufferAddress(.{ .app = .rects }) },
+        .vertex_count = 6,
+        .instance_count = max_rects,
+    });
+    pixels = draw(&gpu);
+    check(pixels, "instanced", in_top_left, .{ 0, 0, 255, 255 });
+    check(pixels, "instanced", in_top_right, .{ 0, 255, 0, 255 });
+    check(pixels, "instanced", in_bottom_left, .{ 255, 0, 0, 255 });
+    check(pixels, "instanced", in_bottom_right, .{ 0, 0, 0, 255 });
+
+    rects[0].color = white;
+    pixels = draw(&gpu);
+    check(pixels, "rewritten buffer", in_top_left, .{ 255, 255, 255, 255 });
+    check(pixels, "rewritten buffer", in_top_right, .{ 0, 255, 0, 255 });
+
+    // red clipped to x 16 to 47 and y 8 to 39, then rects[1], the green top
+    // right quadrant, unclipped
+    frame = gpu.beginImageFrame(.main);
+    frame.pass(.{ 0, 0, 0, 1 });
+    frame.draw(.{ .app = .solid }, .{
+        .push = solidPush(red, whole),
+        .vertex_count = 3,
+        .clip = frame.clip(.{ .x = 16, .y = 8, .width = 32, .height = 32 }),
+    });
+    frame.pass(null);
+    frame.draw(.{ .app = .rects }, .{
+        .push = .{ .rects = gpu.bufferAddress(.{ .app = .rects }) + @sizeOf(Rect) },
+        .vertex_count = 6,
+    });
+    pixels = draw(&gpu);
+    check(pixels, "clipped", .{ .x = 16, .y = 8 }, .{ 0, 0, 255, 255 });
+    check(pixels, "clipped", .{ .x = 20, .y = 39 }, .{ 0, 0, 255, 255 });
+    check(pixels, "clipped", .{ .x = 15, .y = 30 }, .{ 0, 0, 0, 255 });
+    check(pixels, "clipped", .{ .x = 20, .y = 7 }, .{ 0, 0, 0, 255 });
+    check(pixels, "clipped", .{ .x = 40, .y = 40 }, .{ 0, 0, 0, 255 });
+    check(pixels, "clipped", .{ .x = 31, .y = 30 }, .{ 0, 0, 255, 255 });
+    check(pixels, "clipped", .{ .x = 47, .y = 30 }, .{ 0, 0, 255, 255 });
+    check(pixels, "clipped", .{ .x = 48, .y = 30 }, .{ 0, 0, 0, 255 });
+    check(pixels, "unclipped after clipped", in_top_right, .{ 0, 255, 0, 255 });
+
+    checkTooLarge(&gpu);
+    checkDispatchAfterTaken(&gpu);
+
+    for ([_]vow.ImageId{ .main, .other }) |id| {
+        var err: vow.DestroyImageError = undefined;
+        gpu.destroyImage(&err, id, .{}) catch errExit("vow error: {f}", .{err});
+    }
+    {
+        var err: vow.DestroyDeviceError = undefined;
+        gpu.destroyDevice(&err, .{ .timeout = .{ .millis = device_timeout_ms } }) catch
+            errExit("vow error: {f}", .{err});
+    }
+    gpu.deinit(.{});
+    validation.check(&failValidation);
+    validation.stop();
+}
+
+fn failValidation() noreturn {
+    errExit("sop broke Vulkan's rules", .{});
+}
+
+fn solidPush(color: [4]f32, positions: [3][2]f32) SolidPush {
+    return .{ .colors = @splat(color), .positions = positions };
+}
+
+fn draw(gpu: *vow.Gpu) []const u8 {
+    {
+        var err: vow.DrawImageError = undefined;
+        gpu.drawImage(&err, .main, .{}) catch errExit("vow error: {f}", .{err});
+    }
+    while (!gpu.imageDrawn(.main)) {
+        if (gpu.imageFailure(.main)) |failure| errExit("vow error: {f}", .{failure});
+        var fds = [_]std.os.linux.pollfd{
+            .{ .fd = gpu.fd(), .events = std.os.linux.POLL.IN, .revents = 0 },
+        };
+        switch (linux.poll(&fds, -1)) {
+            .ready => {},
+            .errno => |e| errExit("poll failed, errno {d}", .{e}),
+        }
+        {
+            var err: vow.DispatchError = undefined;
+            gpu.dispatch(&err, .{}) catch errExit("vow error: {f}", .{err});
+        }
+    }
+    return gpu.imagePixels(.main);
+}
+
+/// The app's poll sees the drawn event, then createImage takes it, so dispatch
+/// has nothing to read. It has to return at once, not wait out its timeout
+/// and kill sop as stuck.
+fn checkTooLarge(gpu: *vow.Gpu) void {
+    var err: vow.CreateImageError = undefined;
+    if (gpu.createImage(&err, .other, 32768, 32768, .{})) {
+        errExit("createImage of 32768x32768 succeeded", .{});
+    } else |_| if (err.kind != .too_large) errExit("vow error: {f}", .{err});
+}
+
+fn checkDispatchAfterTaken(gpu: *vow.Gpu) void {
+    {
+        var err: vow.DrawImageError = undefined;
+        gpu.drawImage(&err, .main, .{}) catch errExit("vow error: {f}", .{err});
+    }
+    var fds = [_]std.os.linux.pollfd{
+        .{ .fd = gpu.fd(), .events = std.os.linux.POLL.IN, .revents = 0 },
+    };
+    switch (linux.poll(&fds, -1)) {
+        .ready => {},
+        .errno => |e| errExit("poll failed, errno {d}", .{e}),
+    }
+    {
+        var err: vow.CreateImageError = undefined;
+        gpu.createImage(&err, .other, width, height, .{}) catch errExit("vow error: {f}", .{err});
+    }
+    if (!gpu.imageDrawn(.main)) errExit("createImage didn't take the drawn event", .{});
+    var err: vow.DispatchError = undefined;
+    gpu.dispatch(&err, .{ .timeout = .{ .millis = 1000 } }) catch
+        errExit("dispatch with nothing to read failed: {f}", .{err});
+}
+
+/// Within 1 of expected, since 0.5 can round either way.
+fn check(pixels: []const u8, frame: []const u8, point: Point, expected: [4]u8) void {
+    const actual = pixels[(point.y * width + point.x) * 4 ..][0..4];
+    for (actual, expected) |a, e| if (@max(a, e) - @min(a, e) > 1) errExit(
+        "the {s} frame's pixel at {d},{d} is BGRA {any}, not {any}",
+        .{ frame, point.x, point.y, actual.*, expected },
+    );
+}
+
+/// On the best GPU sop lists: a discrete one, then an integrated one.
+fn createDevice(gpu: *vow.Gpu) void {
+    const device_count = blk: {
+        var err: vow.AllocDeviceListError = undefined;
+        break :blk gpu.allocDeviceList(&err, .{}) catch errExit("vow error: {f}", .{&err});
+    };
+    var best: ?struct { index: u32, rank: u2 } = null;
+    for (0..device_count) |index| {
+        const device = blk: {
+            var err: vow.ReadDeviceError = undefined;
+            break :blk gpu.readDevice(&err, .{}) catch errExit("vow error: {f}", .{err});
+        };
+        if (device.missing != .nothing) continue;
+        const rank: u2 = switch (device.type) {
+            .discrete_gpu => 3,
+            .integrated_gpu => 2,
+            else => 1,
+        };
+        if (best == null or rank > best.?.rank) best = .{ .index = @intCast(index), .rank = rank };
+    }
+    const picked = best orelse errExit("vow found no GPU it can use", .{});
+    var attempt: u8 = 1;
+    while (true) : (attempt += 1) {
+        {
+            var err: vow.CreateDeviceError = undefined;
+            gpu.createDevice(
+                &err,
+                picked.index,
+                &.{},
+                .{ .timeout = .{ .millis = device_timeout_ms } },
+            ) catch {
+                // NVIDIA's vkCreateDevice sometimes fails with device_lost
+                if (err.kind == .device_lost and attempt < 3) continue;
+                errExit("vow error: {f}", .{&err});
+            };
+        }
+        break;
+    }
+    {
+        var err: vow.DeallocDeviceListError = undefined;
+        gpu.deallocDeviceList(&err, .{}) catch errExit("vow error: {f}", .{err});
+    }
+}
+
+/// sop's stderr, which errExit prints, so a test that passes prints nothing
+/// and its run step can cache.
+var sop_log: std.os.linux.fd_t = -1;
+
+fn createSopLog() void {
+    sop_log = switch (linux.memfdCreate("sop log", .{})) {
+        .fd => |memfd| memfd,
+        .errno => |e| errExit("memfd_create failed, errno {d}", .{@backingInt(e)}),
+    };
+}
+
+fn errExit(comptime format: []const u8, args: anytype) noreturn {
+    if (sop_log != -1) printSopLog();
+    std.log.err(format, args);
+    std.process.exit(1);
+}
+
+fn printSopLog() void {
+    var buffer: [4096]u8 = undefined;
+    var offset: u63 = 0;
+    while (true) {
+        const size = switch (linux.preadAll(sop_log, &buffer, offset)) {
+            .full => buffer.len,
+            .eof => |size| size,
+            .fail => |fail| {
+                std.log.err("read of sop's log failed, errno {d}", .{@backingInt(fail.errno)});
+                return;
+            },
+        };
+        std.debug.print("{s}", .{buffer[0..size]});
+        if (size < buffer.len) return;
+        offset += buffer.len;
+    }
+}
+
+const std = @import("std");
+const test_validation = @import("validation");
+const deadline = @import("deadline");
+const linux = @import("linux");

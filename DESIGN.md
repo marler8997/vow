@@ -1,0 +1,526 @@
+Design and decisions
+================================================================================
+This file describes what vow is built to do, and why. It's for anyone who
+changes vow. Code that departs from it is a bug, unless this file changes
+first, with the decision and its reason. Where a property can be checked, its
+section says how: a test, or a check by hand where no test can.
+
+The driver runs in its own process
+--------------------------------------------------------------------------------
+The Vulkan driver never loads in the app's process. It loads in sop, the shared
+object process, which is a dynamically linked program embedded in the app. If
+the driver crashes or hangs, only sop is affected. The app notices, and decides
+what to do.
+
+sop never outlives the app
+--------------------------------------------------------------------------------
+sop asks the kernel, through `PR_SET_PDEATHSIG`, to kill it when the thread
+that called `Gpu.init` exits. The kernel kills sop even when sop is stuck in the
+driver. sop polling a pidfd of the app wouldn't cover that case, because a sop
+stuck in the driver polls nothing.
+
+sop also ends only with the app. A terminal sends some signals to the app's
+whole process group, which includes sop: `SIGINT` for Ctrl-C, `SIGQUIT`,
+`SIGTSTP`, and `SIGHUP`. sop ignores them. An app that closes on Ctrl-C, as
+the triangle example does, lets sop destroy its device before it exits.
+
+Enforced by: `test/create`, which sends sop those signals, then has it create
+a device and exit cleanly at `Gpu.deinit`.
+
+sop destroys its device before it exits
+--------------------------------------------------------------------------------
+`Gpu.deinit` closes sop's socket instead of killing sop. sop then waits for the
+GPU to finish the device's work, destroys the device, and exits. `Gpu.deinit`
+kills sop only in two cases:
+
+- sop takes longer than the app's timeout, 5 seconds by default.
+- sop is stuck in a driver call that the app already gave up on.
+
+This works around badly written drivers. When a process exits with its device
+alive, the kernel driver tears the device down, possibly while the GPU still
+runs the device's work. Drivers test that path far less than
+`vkDestroyDevice`, and a driver that gets it wrong can leave the GPU
+misbehaving for every process that uses it next. During vow's tests, which
+kill sop with work on the GPU, NVIDIA's driver logged GPU faults: Xids 31, 32,
+and 69. vow can't fix a driver, but it can keep to the cleanup path that
+drivers are tested on.
+
+A lost device is the exception at `Gpu.deinit`. Nothing of it is left on the
+GPU, so exiting frees it safely. Freeing it would start with a wait, and
+NVIDIA's driver has hung in waits (TODO's first entry). So sop exits without
+destroying it.
+
+When the app destroys a lost device itself, sop frees everything it made. The
+Vulkan spec counts what a submit used as in use until a wait returns, even on
+a lost device, and says that such waits return. So after a submit that loses
+the device, sop waits for the device to go idle before it destroys anything
+that the submit used.
+
+When the app exits without `Gpu.deinit`, the kernel still kills sop, as the
+section above describes. Drivers have to survive that too, but it isn't the
+common path.
+
+Enforced by: `test/create`, which hangs a driver call in each step of sop
+destroying its device at `Gpu.deinit`. Each call has to be reached, so a sop
+that exits without destroying its device fails the test. `Gpu.deinit` has to
+wait out its timeout, log the step, and kill sop, whose log has the stack where
+it's held. When a driver call there fails instead, vow's log has to say how
+sop exited, and sop's log has to name the call. With the device lost, sop has
+to exit without destroying it. `test/stall` leaves a frame on the GPU that
+never finishes, and checks that `Gpu.deinit` logs sop waiting for the GPU. It
+also loses the device in a frame, and recovers in the same sop, which
+runtests runs under the validation layer. `test/create` loses the device in
+the submits of `destroyImage` and `destroyDevice`.
+
+Everything shared has a fixed slot
+--------------------------------------------------------------------------------
+Everything that crosses between the app and sop has a fixed slot, declared at
+build time in the app's configuration. The configuration declares the windows,
+images, pipelines, textures, buffers, and each frame's limits.
+
+Every app that imports the same `vow_template` variant embeds the same sop.
+At build time, vow turns the configuration into tables of fixed-size records
+with no names or pointers, and checks them with sop's own check. At start it
+writes them into a sealed memfd, and sop checks them once. The seals keep the
+memfd as sop checked it. From the tables, both processes compute one layout
+of their shared memory with the same code in `proto`. vow seals the shared
+memfd's size, so the memory can't shrink under sop's mapping.
+
+Each window and image has a frame in the shared memory: its counts, then its
+uploads, passes, draws, clips and push constants, each array as long as its
+limit. A pass runs from its first draw to the next pass's. A draw is 12 bytes:
+its pipeline, its clip and its counts. Its push constants follow the previous
+draw's, so sop finds them by summing push sizes as it records the draws. sop
+reads each record once and checks it before using it. Every pipeline shares one
+pipeline layout, so sop binds the descriptor set once per frame, and binds a
+pipeline or sets a scissor only when it changes from the draw before.
+
+Only a thin layer depends on the configuration
+--------------------------------------------------------------------------------
+`configure` returns the only code that the app's configuration shapes. That
+code holds the enums that name the windows, images, and modules, the arrays
+that those enums size, and wrappers that turn each enum into an index. The
+rest of vow is in the `impl` module, which works in indices and slices.
+It compiles the same way for every configuration.
+
+The C API, libvow, wraps `impl` too. C has no comptime, so libvow
+serializes the app's configuration at run time with the same code that
+`configure` runs at compile time, and checks it the way sop does.
+
+Creating a resource is a round trip
+--------------------------------------------------------------------------------
+The app waits for sop's reply when it creates or changes a resource. That
+covers these calls:
+
+- Attaching and resizing windows.
+- Creating images.
+- Creating the device.
+
+The reply carries any error, so the error comes back from the call that caused
+it. These calls are rare, so the wait costs little.
+
+Every request to sop has a timeout
+--------------------------------------------------------------------------------
+Drivers have hung in `vkCreateDevice` and while destroying a device. Any other
+driver call can reach the same stuck kernel driver. So every call that gives sop
+work takes a timeout in its options struct, 5 seconds by default.
+
+The timeout bounds the work that the call starts, wherever sop does it. This
+table lists that work:
+
+| Work sop does               | Call whose timeout bounds it                   |
+| --------------------------- | ---------------------------------------------- |
+| Serving a request           | The call that sent the request                 |
+| Taking or finishing a frame | `submit`                                       |
+| Finishing an image draw     | `drawImage`                                    |
+| Freeing a retired renderer  | `detachWindow`, `resizeWindow`, `destroyImage` |
+
+Each timeout starts when sop starts the work. sop acks a request that has a
+reply as soon as it reads the request, so that request's timeout starts at the
+ack and measures only the request's own work. A request without a reply starts
+its timeout when vow sends it.
+
+An app that would rather hang than give up passes `.infinite`, which waits
+forever. `Gpu.deinit` takes its own timeout, for how long sop can take to
+destroy its device and exit.
+
+The wait for the ack has no timeout. vow sends a request only after it claims
+sop in sop's main loop, as the next section describes. Between the claim and the
+ack, sop does no work. It wakes from poll, reads the request, and writes the
+ack. So the ack takes only a round trip through the kernel. A timeout on the ack
+could fire only on a bug in sop, or on a machine too loaded to schedule sop.
+
+vow always tracks what sop is doing, as one of these states:
+
+- sop is idle in its main loop.
+- sop is out of its main loop, and vow waits for it to return before vow sends
+  a request.
+- vow waits for sop to ack a request.
+- sop serves a request, and vow waits for the reply.
+
+Each ack and reply names its request. vow checks each one against the request
+it waits on, and panics on one it isn't waiting for.
+
+When a timeout passes, sop prints the stack where it's stuck, and the call fails
+with the kind `timed_out`. The error's message names what sop was doing. It also
+says whether sop didn't reply, or was stuck in earlier work. After a timeout,
+the app can only call `Gpu.deinit`, which logs what sop was doing and kills sop.
+
+Enforced by: `test/create`, whose test layer hangs a driver call in a request,
+and in an image draw. The test checks the error, vow's log, and sop's stack.
+"Not done yet" lists the waits that the test doesn't cover.
+
+vow knows whenever sop is out of its main loop
+--------------------------------------------------------------------------------
+Whenever sop leaves its main loop, vow knows what sop is doing, and learns when
+sop returns. So a request never waits behind work that vow doesn't know about,
+and sop acks every request right away. A late ack can only be a bug in sop.
+
+vow and sop record who has sop in their shared memory, in `Status.owner`. The
+shared memory also holds what sop is doing, and when sop started it. Each
+process changes `Status.owner` with compare-and-swap, so neither misses the
+other's change. The owner changes as follows:
+
+- Before sop leaves its main loop for work of its own, sop moves the owner from
+  idle to operating. That work includes taking or finishing a frame, finishing
+  an image draw, freeing a retired renderer, and reading the display server's
+  messages.
+- sop starts out operating, and stays operating until it first reaches its
+  main loop.
+- Before vow sends a request, vow claims sop by moving the owner from idle to
+  request.
+- If sop is operating or serving a request, vow can't claim sop. vow marks the
+  owner instead, to ask sop to say when it's done.
+- When sop returns to its main loop and finds the owner marked, sop tells vow.
+  After a request, sop sends `released`, which names the request. After its
+  own work, sop sends `returned`, which names its last operation. vow then
+  claims sop again.
+
+While vow waits for sop to return, the timeout of sop's current work bounds the
+wait. That timeout comes from the call that started the work, and starts when
+sop started the work. While sop serves a request, everything sop does counts as
+part of the request, under the request's timeout. That includes frames that sop
+finishes while it waits for the X server's reply.
+
+Both processes enforce the protocol. vow sends nothing to sop until its claim
+succeeds. sop exits for API misuse if a request arrives without a claim.
+
+sop stores when it starts an operation, then the operation. vow reads them in
+the other order, so it can read the last operation with the next one's start.
+When a wait runs out, vow reads both again, and keeps waiting if either
+changed.
+
+Enforced by: `test/create`, which hangs an image draw. The test checks that a
+request, and a request without a reply, both time out behind the draw without
+vow sending them. The test also writes a request to sop's socket without a
+claim, and checks that sop exits for API misuse. `test/race` uses ptrace to
+stop sop at two points and claims sop there. One is a wake of the frame
+eventfd that finds no frame, where sop's `returned` has to name the wake. The
+other is between sop's two stores, where vow's timeout has to name the next
+operation, with that operation's timeout.
+
+The app wakes sop once per frame
+--------------------------------------------------------------------------------
+The app owns its windows and reads every event. For each frame, the app writes
+the frame into shared memory and wakes sop once, through an eventfd. sop renders
+the frame and presents it straight to the display server. sop never wakes the
+app for a frame.
+
+sop reaches the display server differently on each protocol:
+
+- On Wayland, sop writes to the app's own connection, and never reads from it.
+- On X11, sop has its own connection. The app paces its frames by Present's
+  `CompleteNotify` events on its window.
+
+The wake is an eventfd rather than a message on the socket, for two reasons. In
+measurements, the eventfd woke sop a few microseconds sooner. The eventfd also
+coalesces, so several wakes that sop hasn't read yet become one. Spinning on
+shared memory was ruled out, because it burns a core, and it falls apart when
+both processes share one core.
+
+Pixels never cross between the processes
+--------------------------------------------------------------------------------
+Frame and buffer data is never copied between the app and sop. The GPU reads
+the app's buffers where the app wrote them. The GPU writes each frame once,
+straight into the memory that the display server or the app reads.
+
+Checked by hand: follow each frame's and buffer's bytes from where they're
+written to where they're read, in sop's renderer and presenters and in vow, and
+count the copies.
+
+Measuring would check it too. For each frame, record sop's CPU time and the time
+from submit to present, across window sizes, on each path. sop's CPU time should
+stay flat as the window grows, because the GPU moves every byte. A CPU copy
+shows up as a cost that grows with the window's area. Without dma-bufs, a frame
+should take longer than with them only by the GPU's copy. No test measures this
+yet.
+
+How frames reach the display server
+--------------------------------------------------------------------------------
+sop hands each window's frames to the display server in one of three ways. It
+takes the first way that works:
+
+1. Dma-bufs that sop renders into. This way needs all of the following:
+   - sop renders with the GPU that the display server uses.
+   - The driver exports dma-bufs.
+   - The display server takes dma-bufs with modifiers, and says which GPU it
+     uses. That takes DRI3 1.2 on X11, or linux-dmabuf 4 on Wayland.
+2. Linear dma-bufs that the GPU copies each frame into. This way is for X
+   servers with DRI3 1.0 or 1.1, such as Xorg with NVIDIA's own driver. sop
+   has to render with the X server's GPU, and the driver has to copy into
+   linear images and export them as dma-bufs.
+3. Shared memory that the GPU copies each frame into. sop presents the frames
+   through MIT-SHM on X11, or wl_shm on Wayland.
+
+The second way exists because DRI3 before 1.2 takes a dma-buf without a
+modifier. The X server's driver then decides how to read the buffer, and this
+way needs it to read the buffer as linear. NVIDIA's Xorg driver does. NVIDIA's
+Xwayland reads it as block-linear, but Xwayland has DRI3 1.2, so sop never
+takes this way there.
+
+NVIDIA's Vulkan driver can't render into a linear image, but it can copy into
+one. On a GTX 1650 at 1920x1080, the copy took 0.11 ms per frame. The third way
+took 1.9 ms, most of it in the X server's `ShmPutImage`.
+
+The third way happens in cases like these:
+
+- sop renders with the other GPU of a hybrid laptop.
+- The display server renders in software.
+
+In the second and third ways, the GPU does the copy, so the app never needs a
+CPU renderer of its own. The alternative was for vow to report that it can't
+present, and for the app to draw with the CPU. That would be slower, and every
+app would need a second renderer.
+
+On X11, vow requires MIT-SHM, even where every window would get dma-bufs. The
+app connects to the X server before it can know which path its windows take. No
+X server seen so far has DRI3 1.2 without MIT-SHM. If one turns up, MIT-SHM can
+become optional.
+
+Checked by hand: on Xorg with NVIDIA's driver, run `cycle <layer dir> inherit
+linear_dmabuf`, which checks that each window presents through linear dma-bufs.
+`zig build cycle` in `test` runs the cycle test on Xwayland, whose DRI3 is 1.2.
+Adding `dri3-1.0` to its arguments forces the same path, except on NVIDIA's
+Xwayland, which reads the dma-bufs as block-linear.
+
+Memory the GPU and the CPU share
+--------------------------------------------------------------------------------
+The app's buffers live in memory that the app, the GPU, and the display server
+all reach. sop gets that memory in one of two ways, depending on the driver:
+
+- If the driver can import a shared mapping (`VK_EXT_external_memory_host`), sop
+  imports the memfd that the app and the display server already map.
+- If the driver can't, sop allocates host-visible memory and exports it as a
+  dma-buf, which the app and the display server then map. RADV takes this path,
+  because amdgpu refuses memory backed by a file.
+
+sop tries the import in `createDevice`, so each driver takes the path that works
+on it, not one guessed from its name. The memory belongs to the device, so a
+buffer is valid only while a device exists. Each `createDevice` starts the
+buffers over, on every driver alike.
+
+Checked by: running the tests through a Vulkan layer that refuses imports of
+memory backed by a file, as RADV does. With the layer, a driver that accepts
+imports takes the export path instead. The check needs a driver that exports
+host-visible memory as a dma-buf. NVIDIA's driver does, and lavapipe can't
+without udmabuf.
+
+Old drivers stay supported
+--------------------------------------------------------------------------------
+vow has to work on the drivers people already have. A feature that needs a
+newer driver is optional, never the only path. vow has no permanent floor for
+drivers. Today it requires Vulkan 1.3, because that's where it started.
+Supporting an older driver is worth considering when one comes up.
+
+Every failure can be diagnosed
+--------------------------------------------------------------------------------
+Two processes, a display server, and a GPU driver give a problem many places to
+hide. Many failures, such as driver hangs, happen too rarely to reproduce. So
+vow is only usable if each failure carries the evidence that finds its cause.
+
+This is vow's main measure of quality. A failure that leaves out what's needed
+to find its cause is a bug in vow. So is a failure path that no test covers.
+Four rules follow:
+
+- Evidence is opt-out. vow's defaults keep everything that finds a failure's
+  cause, in every build mode. An app loses evidence only by choosing to.
+- Every place vow can hang, and every failure it can report, has a test, and
+  each such test runs in all four build modes.
+- Each such test injects a fault and checks that the evidence points at that
+  fault, not only that evidence exists.
+- Tests never change sop or vow, so they test the code that apps ship. A
+  fault comes in through what sop doesn't control: the Vulkan driver, which
+  a test layer stands in for at each entry point, and sop's other inputs,
+  such as the app's requests and the display server, which the test drives.
+
+Today vow keeps this evidence:
+
+- Errors carry their cause, such as the Vulkan result, the errno, or what the
+  display server sent.
+- sop logs why it exits.
+- sop stores each step of `createDevice` and `destroyDevice`, and of
+  destroying its device at `Gpu.deinit`, in the memory it shares with the
+  app, before taking the step. The last step is sop exiting. When the app
+  gives up on sop in one of them, vow logs the step. The step says where sop
+  is stuck even when sop's stack can't, since sop can be stripped or unable
+  to print. sop can't print while it exits, and after a GPU fault NVIDIA's
+  kernel driver can take seconds to free what an exiting sop had.
+- When sop finds its device lost, it logs where. That's `vkCreateDevice`,
+  with how long it took, or a wait or submit, and for a frame, its submit
+  number and the time since that submit. It logs its pid, which NVIDIA's
+  kernel driver names in its log of the fault, an Xid line. After a wait or
+  submit, it also logs what the driver reports through `VK_EXT_device_fault`,
+  or that the driver has no such report.
+- When a call times out, or the app gives up on a driver call and kills
+  sop, sop first prints the stack that the driver holds. vow signals sop and
+  waits up to 2 seconds for it to print and exit. A call that times out does
+  this before it returns, so the stack is in sop's log even if the app exits
+  without calling `Gpu.deinit`.
+- Zig can't unwind through code without unwind information, which NVIDIA's
+  driver has. So sop also prints the words on its stack that point just past
+  a call instruction, and its executable mappings. The words include the
+  return addresses, which the mappings place in a library.
+- A crash on any thread prints its trace, even a stack overflow. Zig gives
+  sop's own threads a signal stack to handle the fault on, and sop exports
+  `pthread_create`, so each thread the driver starts gets one too. A stack
+  overflow's recursion prints as one frame with a count, through a patch to
+  Zig's standard library. When two threads crash at once, the first prints
+  its trace, and the other waits up to 5 seconds for it to finish.
+- sop can fail to exit in time. A thread in an uninterruptible wait in the
+  kernel can't run the signal's handler, and a thread running in the kernel
+  keeps sop from exiting. In a hang caught on NVIDIA's driver, a sop thread
+  ran in the kernel. If sop doesn't exit in time, vow logs what the kernel
+  shows its parent about sop:
+  - Each thread's state, kernel wait, and syscall, with its stack and
+    instruction pointers.
+  - sop's executable mappings.
+  - For each thread the kernel shows a stack pointer for, the words on its
+    stack that point just past a call instruction.
+
+  The kernel doesn't show the other registers, so vow can't unwind the
+  stacks. Reading sop's mappings and memory waits for sop's `mmap_lock`,
+  which a stuck sop thread can hold, and nothing can end that wait. So a
+  child process of the app does those reads. If the child takes over a
+  second, vow logs where it waits and gives up on it.
+- After it kills sop, `Gpu.deinit` waits up to 2 seconds for sop to exit. A
+  thread stuck in the kernel can keep sop from exiting, so vow then logs each
+  thread's state and kernel wait, and leaves sop.
+- A test that fails or times out prints both processes' logs, and what each
+  thread was waiting on, before anything is killed.
+
+Enforced by: `test/deadline`, which says what a hung test was waiting for, and
+`test/create`, which the test step builds in all four build modes, with sop
+stripped and not. For each step of `createDevice` and `destroyDevice` but
+`linear_exports`, the test layer hangs a driver call in that step, and
+`Gpu.deinit` kills sop.
+`test/create` checks that vow logged that step. It checks that sop's log has
+the stack, scanned, and unless sop is stripped, unwound to sop's call that
+hangs. A step that only some devices take is checked where the device takes
+it, and the test says when it doesn't.
+With every signal blocked in sop, it checks that vow's log has the main thread
+and return addresses in sop's code.
+The test layer also starts a thread, as a driver does, and overflows its stack.
+`test/create` checks that sop's log has the fault and the scanned stack.
+`test/stall` loses the device in a frame's submit, and checks that sop's log
+names the submit, sop's pid, and what the driver reports.
+`linear_exports` needs an X server without DRI3 1.2, so `test/cycle` checks it
+on X11 the same way, telling sop that the X server has no DRI3 1.2. It runs on
+Xvfb and on Xwayland, where the step is taken.
+`test/unkillable` serves a FUSE file system that doesn't answer reads, and
+checks that `Gpu.deinit` still closes every fd and file mapping of vow's in the
+app in two cases:
+- The test layer holds sop in a read of the file, which SIGKILL doesn't end.
+  `Gpu.deinit` gives up on sop's exit and logs sop's main thread waiting in
+  the read.
+- The test layer maps the file into sop as code and leaves a pointer into it
+  on the stack of a hang that blocks every signal. vow's scan of the stack
+  reads the file's page through sop and waits while holding sop's
+  `mmap_lock`. `Gpu.deinit` gives up on the scan and logs where it waits.
+
+Errors, exits, and panics
+--------------------------------------------------------------------------------
+vow handles each kind of problem in one way:
+
+- Each call that talks to sop returns its own error type. The error's kind says
+  what the app can do about it.
+- Misusing the API is a bug in the app, so vow panics, for the stack trace.
+- Bad data from the other process, or a failed system call, isn't a bug in the
+  code that sees it. That code exits or returns an error, and reports what it
+  got.
+- Nothing falls back silently. An unexpected answer is an error.
+
+sop's main loop never waits for the GPU
+--------------------------------------------------------------------------------
+A GPU or its driver can hang, so sop's main loop never waits on GPU work, and it
+answers every request. The app sees whether each frame finished, decides how
+long is too long, and gives up by killing sop.
+
+sop learns that GPU work is done from the work's sync file, and waits on the
+work's fence only after that. If a sync file fires with an error, sop exits
+instead of waiting. NVIDIA's driver times out work that the GPU doesn't finish,
+and fails its sync file. But the driver can leave the fence unsignaled with no
+device loss, so a wait on that fence would never return.
+
+Only CPU renderers lack sync files. Their work always finishes, so sop waits on
+their fences directly. A GPU without sync files would block sop the same way.
+If a frame then hung, sop would stop answering. No GPU we know of lacks sync
+files.
+
+Some driver calls can hang too, and `vkCreateDevice` and `vkDestroyDevice` have
+been seen to. For those two, sop replies once before calling the driver and once
+after, and the app times out the second reply. For every other request, the app
+waits for sop's reply.
+
+Enforced by: `test/stall` and `test/create`.
+
+sop runs on one thread
+--------------------------------------------------------------------------------
+sop's code runs only on its main thread. The driver makes threads of its own
+in sop, but sop makes none. More sop threads have no known benefit. These are
+the ones considered, each of which vow already has:
+
+- Watching a stuck driver call: vow already does it from outside sop. It has
+  the step that sop stores before the call, the stack that sop prints on vow's
+  signal, and what the kernel shows of each sop thread. A sop thread could
+  read the stuck thread's stack without vow's wait on `mmap_lock`, but not the
+  stuck thread's registers, so it couldn't unwind the stack any further than
+  vow can.
+- Waiting on fences on a device without sync files: only CPU renderers lack
+  them, and their work always finishes.
+- Answering requests during long work: sop's main loop never waits for the
+  GPU, and vow knows whenever sop is out of it.
+- Waking sooner: one poll waits on the frame eventfd, the sync files, and the
+  sockets together, so sop wakes for whichever is ready first.
+- Spreading a frame's work across cores: sop records one command buffer per
+  frame. No measurement shows sop's CPU time limiting a frame.
+
+One thread is what lets vow track what sop is doing as one state in shared
+memory: one owner, one operation, one step. A second thread would make each of
+those plural, and add places to hang that each need a test. sop is built
+single-threaded, so Zig's standard library leaves out its locking.
+
+A restarted sop starts clean
+--------------------------------------------------------------------------------
+An answer that the display server sends for a dead sop's frame never counts as
+the new sop's. On X11, each sop's presents carry a generation number in their
+serials. On Wayland, the app forgets the dead sop's presentation feedbacks.
+
+Enforced by: the `display` package's tests, which hand it the answer for a dead
+sop's frame. On X11 that answer is a `CompleteNotify`, and on Wayland it's a
+presentation feedback.
+
+Not done yet
+--------------------------------------------------------------------------------
+The design calls for the following, which aren't done yet:
+
+- Failure tests in every build mode. Today only `test/create` runs in every
+  mode.
+- A test of each place vow can hang. Today `test/create` times out
+  `allocDeviceList`, `createImage`, and `destroyImage` in the driver, and a
+  request and a send behind a stuck image draw. These aren't tested:
+  `loadVulkan`, `readDevice`, the window calls, a request behind a stuck frame,
+  a retired renderer, or sop's start, the waits for the X server, and driver
+  calls in frames.
+- Every example runs headless, with its pixels checked. Today only `test/image`
+  checks pixels, and only of images.
+- A pipeline cache on disk.

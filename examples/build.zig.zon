@@ -1,0 +1,31 @@
+.{
+    .name = .examples,
+    .fingerprint = 0x7bd0ad45a84ac4fb,
+    .version = "0.0.1",
+    .minimum_zig_version = "0.17.0",
+    .zig_version = "0.17.1",
+    .dependencies = .{
+        .vow = .{ .path = ".." },
+        .display = .{
+            .url = "git+https://github.com/marler8997/display#9572e91a238b769068452c255e11e34032e8937f",
+            .hash = "display-0.0.1-5u04UNubAwDOszySG51OR8YGT-kTi_I39TSkL5ajGTGs",
+        },
+        .linux = .{
+            .url = "git+https://github.com/marler8997/linux-zig#c2fce379895c77ddb3c17b2c56c190223398e2a9",
+            .hash = "linux-0.0.0-S12AGYTbAgDCnwaZv6pu2-djsw-0GeRd7Hu4n-0Xtz7D",
+        },
+        .shader_compiler = .{
+            .url = "git+https://codeberg.org/Games-by-Mason/mr_glsl#08affb9bcf26667ff5e88963d8e6d69fe90326a7",
+            .hash = "mr_glsl-1.2.0-TvZVkF3AAADuQ3vlTxLBJIeW183PC7qOQLN00VUdG1yP",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "backdrop",
+        "c_triangle",
+        "modules",
+        "triangle",
+        "video",
+    },
+}
