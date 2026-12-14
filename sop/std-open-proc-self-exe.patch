@@ -1,5 +1,5 @@
 diff --git a/debug/SelfInfo/Elf.zig b/debug/SelfInfo/Elf.zig
-index 93cee28..88cb816 100644
+index 93cee28..6d0067c 100644
 --- a/debug/SelfInfo/Elf.zig
 +++ b/debug/SelfInfo/Elf.zig
 @@ -363,7 +363,10 @@ const Module = struct {
@@ -14,3 +14,20 @@ index 93cee28..88cb816 100644
              defer file.close(io);
              break :res std.debug.ElfFile.load(gpa, io, file, mod.build_id, &.native(path));
          };
+@@ -506,8 +509,14 @@ const DlIterContext = struct {
+         const module_index = si.modules.items.len;
+         try si.modules.append(gpa, .{
+             .load_offset = info.addr,
+-            // Android libc uses NULL instead of "" to mark the main program
+-            .name = std.mem.sliceTo(info.name, 0) orelse "",
++            // Android libc uses NULL instead of "" to mark the main program.
++            // musl names the main program, which comes first, by AT_EXECFN:
++            // /dev/fd/N for a program run with execveat, which can have closed
++            // N since.
++            .name = if (builtin.os.tag == .linux and module_index == 0)
++                ""
++            else
++                std.mem.sliceTo(info.name, 0) orelse "",
+             .build_id = build_id,
+             .gnu_eh_frame = gnu_eh_frame,
+             .unwind = null,

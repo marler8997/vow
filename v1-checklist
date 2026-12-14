@@ -14,7 +14,9 @@ Testing:
   run covers it.
 - aarch64 with pointer authentication, whose signed return addresses the
   stack scan may match to no mapping.
-- musl, where std may look for sop's debug info in /dev/fd/5, which sop closes.
+- sop's stack on musl.  musl names the main program /dev/fd/5, which sop
+  closes, so sop's std patch opens /proc/self/exe for the first module.
+  Only glibc's path is tested; CI's Alpine run makes no stack.
 
 Features:
 - explicit sync on X11: PresentPixmapSynced, of Present 1.4, needs the

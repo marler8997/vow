@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Runs vow's tests (test/), then fuzzes 100 inputs, each on one of the four
+# display servers the fuzz test starts itself. The tests never use your own
+# display.
+#   ./runtests [zig build args...]
+set -euo pipefail
+cd "$(dirname "$0")/test"
+# the tests and the fuzzer share zig-out, .zig-cache and the fuzz corpus in it
+mkdir -p .zig-cache
+exec 9>.zig-cache/tests.lock
+if ! flock -n 9; then
+    echo "another runtests or fuzz is running in this checkout, or left these behind:"
+    fuser -v .zig-cache/tests.lock
+    exit 1
+fi
+
+env -u DISPLAY -u WAYLAND_DISPLAY -u XDG_SESSION_TYPE zig build test --summary all "$@"
+
+log=$(mktemp /tmp/vow-fuzz.XXXXXX)
+env -u DISPLAY -u WAYLAND_DISPLAY -u XDG_SESSION_TYPE \
+    timeout 600 zig build fuzz --fuzz=100 "$@" >"$log" 2>&1 ||
+    { cat "$log"; echo "FAIL(fuzz): zig build fuzz failed"; exit 1; }
+# --fuzz=N exits 0 even when an input fails
+if grep -q "input saved to" "$log" || ! grep -q "FUZZING REPORT" "$log"; then
+    cat "$log"
+    echo "FAIL(fuzz): an input failed"
+    exit 1
+fi
+rm "$log"
+echo "PASS(fuzz): 100 inputs over the 4 servers, with no failure and no validation error"
