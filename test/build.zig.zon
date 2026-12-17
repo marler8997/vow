@@ -1,0 +1,41 @@
+.{
+    .name = .vow_test,
+    .fingerprint = 0x27bcbf011090c29c,
+    .version = "0.0.1",
+    .minimum_zig_version = "0.17.1",
+    .zig_version = "0.17.1",
+    .dependencies = .{
+        .vow = .{ .path = ".." },
+        .examples = .{ .path = "../examples" },
+        .linux = .{
+            .url = "git+https://github.com/marler8997/linux-zig#fd23f0799af49294dfe766aef6223269b5600298",
+            .hash = "linux-0.0.0-S12AGaMKAwB-TQSNFNxi1yQHFfeNLO17_neSp1EQj3hJ",
+        },
+        .x11 = .{
+            .url = "git+https://github.com/marler8997/zigx#5f5af0e88bee56f288a34045e8875a97c0a5078c",
+            .hash = "x11-0.0.0-yWuw5iRDDwDQvFsmZ_Comm9ML7RMSLNHRqk3vjOHq0_T",
+        },
+        .wayland = .{
+            .url = "git+https://github.com/marler8997/wayland-zig#2fbb63d00dc958a41a9fb4685f98c733ec6ee351",
+            .hash = "wayland-0.0.0-nl2rubiaAQDO0V1KjmvbaWtp11ZQO-BEdyaEkBtS-lar",
+        },
+        .patch = .{
+            .url = "git+https://github.com/marler8997/zig-patch#c3ad78b305ba03bcd645c0bac004d1719407c6b8",
+            .hash = "patch-0.0.0-WCKjsxixAADfwXQv4Vugyxo6PFbDFuuyM7ly3OiqZRYR",
+        },
+        .display = .{
+            .url = "git+https://github.com/marler8997/display#7c1f3bcb32a1f299c23395b0fffb9d61baf9a9cc",
+            .hash = "display-0.0.1-5u04UOT_AwC1Vp8yMqfsikacWKL7swgr6gxQtNmSvJa9",
+        },
+        .shader_compiler = .{
+            .url = "git+https://codeberg.org/Games-by-Mason/mr_glsl#08affb9bcf26667ff5e88963d8e6d69fe90326a7",
+            .hash = "mr_glsl-1.2.0-TvZVkF3AAADuQ3vlTxLBJIeW183PC7qOQLN00VUdG1yP",
+        },
+        .libwayland_1_22 = .{
+            .url = "https://gitlab.freedesktop.org/wayland/wayland/-/releases/1.22.0/downloads/wayland-1.22.0.tar.xz",
+            .hash = "N-V-__8AABF0FwBANddOGXjj5AZ9gdGnSv9er2qAzHCq3lnu",
+            .lazy = true,
+        },
+    },
+    .paths = .{""},
+}

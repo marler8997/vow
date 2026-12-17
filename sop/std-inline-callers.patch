@@ -1,0 +1,132 @@
+diff --git a/debug/Dwarf.zig b/debug/Dwarf.zig
+--- a/debug/Dwarf.zig
++++ b/debug/Dwarf.zig
+@@ -314,8 +314,23 @@
+ const Func = struct {
+     pc_range: ?PcRange,
+     name: ?[]const u8,
++    /// Where an inlined function's caller calls it.
++    call: ?Call,
++
++    const Call = struct { file: u32, line: u32, column: u32 };
+ };
+ 
++fn callSite(die: *const Die) ?Func.Call {
++    if (die.tag_id != DW.TAG.inlined_subroutine) return null;
++    const file = die.getAttr(AT.call_file) orelse return null;
++    const line = die.getAttr(AT.call_line) orelse return null;
++    return .{
++        .file = file.getUInt(u32) catch return null,
++        .line = line.getUInt(u32) catch return null,
++        .column = if (die.getAttr(AT.call_column)) |column| column.getUInt(u32) catch 0 else 0,
++    };
++}
++
+ pub fn section(di: Dwarf, dwarf_section: Section.Id) ?[]const u8 {
+     return if (di.sections[@backingInt(dwarf_section)]) |s| s.data else null;
+ }
+@@ -463,6 +478,7 @@
+                     compile_unit.frame_base = die_obj.getAttr(AT.frame_base);
+                 },
+                 DW.TAG.subprogram, DW.TAG.inlined_subroutine, DW.TAG.subroutine, DW.TAG.entry_point => {
++                    const call = callSite(&die_obj);
+                     const fn_name = x: {
+                         var this_die_obj = die_obj;
+                         // Prevent endless loops
+@@ -523,6 +539,7 @@
+                                     .start = low_pc,
+                                     .end = pc_end,
+                                 },
++                                .call = call,
+                             });
+ 
+                             break :blk true;
+@@ -548,6 +565,7 @@
+                                     .start = range.start,
+                                     .end = range.end,
+                                 },
++                                .call = call,
+                             });
+                         }
+                     }
+@@ -556,6 +574,7 @@
+                         try di.func_list.append(gpa, .{
+                             .name = fn_name,
+                             .pc_range = null,
++                            .call = call,
+                         });
+                     }
+                 },
+@@ -1318,6 +1337,24 @@
+     };
+ }
+ 
++fn callLocation(
++    text_arena: Allocator,
++    compile_unit: *const CompileUnit,
++    call: Func.Call,
++) !std.debug.SourceLocation {
++    const slc = &(compile_unit.src_loc_cache orelse return bad());
++    const first_file = @intFromBool(slc.version < 5);
++    if (call.file < first_file or call.file - first_file >= slc.files.len) return bad();
++    const file_entry = &slc.files[call.file - first_file];
++    if (file_entry.dir_index >= slc.directories.len) return bad();
++    const dir_name = slc.directories[file_entry.dir_index].path;
++    return .{
++        .line = call.line,
++        .column = call.column,
++        .file_name = try std.fs.path.join(text_arena, &.{ dir_name, file_entry.path }),
++    };
++}
++
+ fn getString(di: Dwarf, offset: u64) ![:0]const u8 {
+     return getStringGeneric(di.section(.debug_str), offset);
+ }
+@@ -1644,7 +1681,6 @@
+     resolve_inline_callers: bool,
+     symbols: *std.ArrayList(std.debug.Symbol),
+ ) std.debug.SelfInfoError!void {
+-    _ = resolve_inline_callers;
+     const gpa = std.debug.getDebugInfoAllocator();
+ 
+     const compile_unit = di.findCompileUnit(endian, address) catch |err| switch (err) {
+@@ -1652,11 +1688,12 @@
+         error.Overflow => return error.InvalidDebugInfo,
+         error.ReadFailed, error.InvalidDebugInfo, error.MissingDebugInfo => |e| return e,
+     };
++    const compile_unit_name = compile_unit.die.getAttrString(di, endian, std.dwarf.AT.name, di.section(.debug_str), compile_unit) catch |err| switch (err) {
++        error.MissingDebugInfo, error.InvalidDebugInfo => null,
++    };
+     try symbols.append(symbol_allocator, .{
+         .name = di.getSymbolName(address),
+-        .compile_unit_name = compile_unit.die.getAttrString(di, endian, std.dwarf.AT.name, di.section(.debug_str), compile_unit) catch |err| switch (err) {
+-            error.MissingDebugInfo, error.InvalidDebugInfo => null,
+-        },
++        .compile_unit_name = compile_unit_name,
+         .source_location = di.getLineNumberInfo(gpa, text_arena, endian, compile_unit, address) catch |err| switch (err) {
+             error.MissingDebugInfo, error.InvalidDebugInfo => null,
+             error.ReadFailed,
+@@ -1667,6 +1704,23 @@
+             else => |e| return e,
+         },
+     });
++    if (!resolve_inline_callers) return;
++    // Each function the innermost one is inlined into, at its call. Children
++    // follow their parents in func_list.
++    var call: ?Func.Call = null;
++    var i: usize = di.func_list.items.len;
++    while (i > 0) {
++        i -= 1;
++        const func = &di.func_list.items[i];
++        const range = func.pc_range orelse continue;
++        if (address < range.start or address >= range.end) continue;
++        if (call) |site| try symbols.append(symbol_allocator, .{
++            .name = func.name,
++            .compile_unit_name = compile_unit_name,
++            .source_location = callLocation(text_arena, compile_unit, site) catch null,
++        });
++        call = func.call orelse break;
++    }
+ }
+ 
+ /// DWARF5 7.4: "In the 32-bit DWARF format, all values that represent lengths of DWARF sections and
